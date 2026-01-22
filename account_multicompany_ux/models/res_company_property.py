@@ -3,7 +3,6 @@
 # directory
 ##############################################################################
 import logging
-from ast import literal_eval
 
 from odoo import _, api, fields, models, tools
 from odoo.exceptions import UserError
@@ -51,55 +50,86 @@ class ResCompanyProperty(models.Model):
     property_field = fields.Char(
         compute="_compute_property_field",
     )
-    property_domain = fields.Json(compute="_compute_property_account_domain")
     property_account_id = fields.Many2one(
         "account.account",
         string="Account",
         compute="_compute_property_account",
         inverse="_inverse_property_account",
+        check_company=True,
+        domain="account_domain",
     )
+    account_domain = fields.Binary(compute="_compute_account_domain")
     property_term_id = fields.Many2one(
         "account.payment.term",
         string="Payment Term",
         compute="_compute_property_term",
         inverse="_inverse_property_term",
+        check_company=True,
     )
     property_position_id = fields.Many2one(
         "account.fiscal.position",
         string="Fiscal Position",
         compute="_compute_property_position",
         inverse="_inverse_property_position",
+        check_company=True,
     )
     property_pricelist_id = fields.Many2one(
         "product.pricelist",
         string="Pricelist",
         compute="_compute_property_pricelist",
         inverse="_inverse_property_pricelist",
+        check_company=True,
+        # en odoo se hace asi pero por ahora lo dejamos con check_company, en odoo pareciera haber un bug porque
+        # no considera pricelist del parent
+        # company_dependent=False,  # behave like company dependent field but is not company_dependent
+        # domain=lambda self: [('company_id', 'in', (self.env.company.id, False))],
     )
     property_credit_id = fields.Float(
         string="Credit",
         compute="_compute_property_credit",
         inverse="_inverse_property_credit",
     )
-    # Nuevo campo para credit con moneda
-    property_credit_currency_id = fields.Many2one(
-        "res.currency",
-        string="Credit Currency",
-        compute="_compute_property_credit_currency",
-    )
     standard_price = fields.Float(
-        string="standard_price",
         compute="_compute_property_standard_price",
         inverse="_inverse_property_standard_price",
         digits="Product Price",
     )
-    # display_name = fields.Char(
-    #     compute='_compute_display_name'
-    # )
+    credit_limit = fields.Float(
+        compute="_compute_property_credit_limit",
+        inverse="_inverse_property_credit_limit",
+    )
+    record_currency_id = fields.Many2one(
+        "res.currency",
+        compute="_compute_record_currency",
+    )
 
-    @api.onchange("property_field", "company_id")
-    def _onchange_property_field(self):
-        return {"domain": {"property_account_id": [("company_ids", "=", False)]}}
+    @api.depends("property_field")
+    def _compute_account_domain(self):
+        for rec in self:
+            if rec.property_field == "property_account_receivable_id":
+                domain = [("account_type", "=", "asset_receivable")]
+            elif rec.property_field == "property_account_payable_id":
+                domain = [("account_type", "=", "liability_payable")]
+            # para las income / expense accounts de productos y categorías
+            else:
+                domain = [
+                    (
+                        "account_type",
+                        "not in",
+                        ("asset_receivable", "liability_payable", "asset_cash", "liability_credit_card", "off_balance"),
+                    )
+                ]
+            rec.account_domain = domain
+
+    @api.depends("property_field")
+    def _compute_record_currency(self):
+        for rec in self:
+            if rec.property_field in ["credit", "credit_limit"]:
+                rec.record_currency_id = rec.company_id.currency_id
+            elif rec.property_field == "standard_price":
+                rec.record_currency_id = rec._get_record().cost_currency_id
+            else:
+                rec.record_currency_id = False
 
     @api.model
     def _get_companies(self):
@@ -130,9 +160,8 @@ class ResCompanyProperty(models.Model):
     def _get_property_comodel(self):
         property_field = self.env.context.get("property_field")
         record = self._get_record()
-        if record:
-            field = self._get_record()._fields.get(property_field)
-            return field and field.comodel_name or False
+        field = record._fields.get(property_field)
+        return field and field.comodel_name or False
 
     @api.model
     def _get_record(self):
@@ -140,20 +169,15 @@ class ResCompanyProperty(models.Model):
         active_model = context.get("active_model")
         active_id = context.get("active_id")
         property_field = context.get("property_field")
-        if not property_field or not active_id or not active_model:
-            _logger.warning("Could not get property record from context %s" % context)
-            return False
+        # no verificamos tener active_id para que cuando estamos en "create" y viene False o NewId se compute igual
+        # recordset vacio y luego se pueda obtener el comodel
+        if not property_field or not active_model:
+            raise UserError(_("Active_model or propert_field missing on context: %s", self._context))
         return self.with_company(self.id).env[active_model].browse(active_id)
 
     @api.model
     def _get_company_property_field(self):
         comodel = self._get_property_comodel()
-        property_field = self.env.context.get("property_field")
-
-        # Si no hay comodel o property_field, retornar None para evitar el error
-        if not comodel or not property_field:
-            return None
-
         if comodel == "account.account":
             company_property_field = "property_account_id"
         elif comodel == "account.fiscal.position":
@@ -163,12 +187,15 @@ class ResCompanyProperty(models.Model):
         elif comodel == "product.pricelist":
             company_property_field = "property_pricelist_id"
         else:
+            property_field = self._context.get("property_field")
             if property_field == "standard_price":
                 company_property_field = "standard_price"
             elif property_field == "credit":
                 company_property_field = "property_credit_id"
+            elif property_field == "credit_limit":
+                company_property_field = "credit_limit"
             else:
-                raise UserError(_("Property for model %s not implemented yet", comodel))
+                raise UserError(_("Property for field %s not implemented yet", property_field))
         return company_property_field
 
     @api.depends("company_id", "property_field")
@@ -184,11 +211,6 @@ class ResCompanyProperty(models.Model):
         for rec in self:
             company_property_field = rec._get_company_property_field()
 
-            # Si no hay company_property_field, usar display_name por defecto
-            if not company_property_field:
-                rec.display_name = rec.company_id.get_company_sufix() or rec.company_id.name
-                continue
-
             rec.invalidate_recordset([company_property_field])
             rec.modified([company_property_field])
 
@@ -202,9 +224,9 @@ class ResCompanyProperty(models.Model):
                 #     company_field, precision_digits=precision_digits)
 
                 # Si es el campo credit, incluir la moneda
-                if rec.property_field == "credit" and rec.property_credit_currency_id:
+                if rec.property_field in ["credit", "credit_limit", "standard_price"] and rec.record_currency_id:
                     display_name = "%s %s%s" % (
-                        rec.property_credit_currency_id.symbol or rec.property_credit_currency_id.name,
+                        rec.record_currency_id.symbol or rec.record_currency_id.name,
                         company_field or 0,
                         rec.company_id.get_company_sufix(),
                     )
@@ -228,31 +250,20 @@ class ResCompanyProperty(models.Model):
         return getattr(record, property_field)
 
     @api.depends("property_field")
+    def _compute_property_credit_limit(self):
+        for record in self:
+            if record.property_field == "credit_limit":
+                record.credit_limit = record._get_property_value()
+            else:
+                record.credit_limit = False
+
+    @api.depends("property_field")
     def _compute_property_standard_price(self):
         for record in self:
             if record.property_field == "standard_price":
                 record.standard_price = record._get_property_value()
             else:
                 record.standard_price = False
-
-    @api.depends("property_field", "company_id")
-    def _compute_property_account_domain(self):
-        for record in self:
-            if record._get_property_comodel() == "account.account":
-                domain = self.env.context.get("property_domain")
-                if not domain:
-                    field = record._get_record()._fields.get(record.property_field)
-                    try:
-                        domain = literal_eval(field.domain)
-                    except:
-                        domain = []
-                record.property_domain = [
-                    "|",
-                    ("company_ids", "=", False),
-                    ("company_ids", "in", record.company_id.id),
-                ] + domain
-            else:
-                record.property_domain = []
 
     @api.depends("property_field")
     def _compute_property_account(self):
@@ -294,15 +305,6 @@ class ResCompanyProperty(models.Model):
             else:
                 record.property_credit_id = 0
 
-    @api.depends("property_field")
-    def _compute_property_credit_currency(self):
-        for record in self:
-            if record.property_field == "credit":
-                # Obtener la moneda de la compañía
-                record.property_credit_currency_id = record.company_id.currency_id
-            else:
-                record.property_credit_currency_id = False
-
     def _set_property_value(self, value):
         self.ensure_one()
         record = self._get_record()
@@ -334,6 +336,10 @@ class ResCompanyProperty(models.Model):
     def _inverse_property_standard_price(self):
         for rec in self:
             rec._set_property_value(rec.standard_price)
+
+    def _inverse_property_credit_limit(self):
+        for rec in self:
+            rec._set_property_value(rec.credit_limit)
 
     def web_read(self, specification):
         fields_to_read = list(specification) or {"id"}
